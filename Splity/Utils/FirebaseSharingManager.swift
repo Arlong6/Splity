@@ -113,11 +113,24 @@ final class FirebaseSharingManager {
     private func uniqueCode() async -> String {
         var code = generateCode()
         for _ in 0..<5 {
-            let existing = try? await db.collection("inviteCodes").document(code).getDocument()
-            if existing?.exists != true { break }
+            do {
+                let existing = try await db.collection("inviteCodes").document(code).getDocument()
+                if !existing.exists { break }
+            } catch {
+                // rules 對已過期的碼拒讀（文件仍在、不可覆寫）→ 視為已佔用，換一組。
+                // 其他錯誤（如離線）維持原行為：直接用這組。
+                guard Self.isPermissionDenied(error) else { break }
+            }
             code = generateCode()
         }
         return code
+    }
+
+    /// firestore.rules 對已過期的邀請碼回 permission-denied（伺服器端把關 TTL）。
+    static func isPermissionDenied(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == FirestoreErrorDomain
+            && ns.code == FirestoreErrorCode.Code.permissionDenied.rawValue
     }
 
     /// Creates invite code for a group. Uploads group data to Firestore if not already shared.
@@ -206,7 +219,13 @@ final class FirebaseSharingManager {
 
         let upperCode = code.uppercased()
 
-        let codeDoc = try await db.collection("inviteCodes").document(upperCode).getDocument()
+        let codeDoc: DocumentSnapshot
+        do {
+            codeDoc = try await db.collection("inviteCodes").document(upperCode).getDocument()
+        } catch where Self.isPermissionDenied(error) {
+            // rules 對已過期的碼拒讀
+            throw SharingError.inviteCodeExpired
+        }
         guard codeDoc.exists, let data = codeDoc.data(),
               let groupId = data["groupId"] as? String else {
             throw SharingError.inviteCodeNotFound
